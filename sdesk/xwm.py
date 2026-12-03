@@ -36,6 +36,7 @@ class XWM:
         self._watched = set()            # windows whose property changes mean "look at the window list again"
         self._tracked = set()            # every window of the client list: we hear when it moves, resizes, maps, changes
         self._geo_serial = 0             # goes up when such a window (or the list) changed: see geometry_serial
+        self._root_seen = {}             # last value of the root properties that kwin writes again unchanged
         self._scans = {}                 # name -> (serial, time, argument, result) of a scan of the window list
         self._atom_names = {}            # atom -> name (an atom keeps its name for as long as the X server runs)
         self._own_strut = {}
@@ -618,6 +619,13 @@ class XWM:
             elif ev.type == X.PropertyNotify:
                 name = self._atom_name(ev.atom)
                 if ev.window.id == self.root.id:
+                    if name in ("_NET_WORKAREA", "_NET_DESKTOP_GEOMETRY"):
+                        # kwin writes these again, unchanged, each time one of our gap windows maps or unmaps. Reacting
+                        # to that hid and showed the gap windows again: an endless loop of ~35 layouts a second.
+                        value = tuple(self._cardinals(self.root, name))
+                        if self._root_seen.get(name) == value:
+                            continue
+                        self._root_seen[name] = value
                     if name in ROOT_GEOMETRY_PROPS:
                         self._geo_serial += 1
                     if name in ("_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP"):

@@ -67,7 +67,7 @@ def _event_xwm():
     x = XWM.__new__(XWM)
     x.d, x.root = _EventDisplay(), SimpleNamespace(id=1000)
     x._watched, x._tracked, x._geo_serial, x._scans, x._atom_names = {5}, {5, 6}, 0, {}, {}
-    x._zone_idx, x._keys = {}, {}
+    x._zone_idx, x._keys, x._root_seen = {}, {}, {}
     x.fired = []
     x.on_clients = lambda: x.fired.append("clients")
     x.on_active = x.on_workarea = lambda: None
@@ -146,3 +146,22 @@ def test_atom_names_are_asked_once():
     x.d.events += [_prop(5, 2), _prop(5, 2), _prop(5, 2)]
     x.pump()
     assert x.d.name_calls == 1
+
+
+def test_a_workarea_written_again_unchanged_is_ignored():
+    """kwin writes _NET_WORKAREA again each time a gap window maps: that must not start a new layout (endless loop)."""
+    x = _event_xwm()
+    NAMES[77] = "_NET_WORKAREA"
+    area = [0, 0, 5120, 1380]
+    x._cardinals = lambda window, name: list(area)
+    x.on_workarea = lambda: x.fired.append("workarea")
+    x.d.events += [_prop(1000, 77)]
+    x.pump()                                               # the first value: a real change
+    serial = x.geometry_serial()
+    x.d.events += [_prop(1000, 77), _prop(1000, 77)]
+    x.pump()                                               # the same value again
+    assert x.fired == ["workarea"] and x.geometry_serial() == serial
+    area[3] = 1300
+    x.d.events += [_prop(1000, 77)]
+    x.pump()
+    assert x.fired == ["workarea", "workarea"] and x.geometry_serial() > serial
