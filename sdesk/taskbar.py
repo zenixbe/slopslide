@@ -234,7 +234,10 @@ class Taskbar(Gtk.Window):
         self.on_mute = lambda: None                   # middle click: mute / unmute
         self.sound_tip = ""
         self._clock_timer = 0
-        self._spin_timer = 0                           # redraws the bar while a thread badge shows "working"
+        self._spin_timer = 0                           # redraws the "working" thread badges while one shows
+        self._spin_rects = {}                          # box key -> [(x, y, w, h)] of its "working" badges, as last painted
+        self._badge_sink = None                        # while the bar is painted: the list those rectangles go into
+        self._today_cache = None                       # (toggl.State, local day, seconds of its finished entries today)
         self.nag_after, self.nag_every = nag_after, nag_every     # seconds minimised before it shakes / seconds between shakes
         self._last_nag = time.monotonic()
         self._nag_timer = 0
@@ -625,9 +628,18 @@ class Taskbar(Gtk.Window):
             self.area.queue_draw()
         if "toggl" in self.items and self.toggl is not None:
             if self.toggl.running:
-                self.area.queue_draw()                                    # the running time ticks
+                self._queue_box("toggl")                                  # the running time ticks: only its own box
             self._toggl_nag()
         return True
+
+    def _queue_box(self, key):
+        """Repaint one box only (the whole bar if it is not laid out yet)."""
+        pos = self.row.positions().get(key)
+        if pos is None:
+            self.area.queue_draw()
+            return
+        bx, by, bw, bh = self._box_rect(key, *pos)
+        self.area.queue_draw_area(math.floor(bx) - 1, math.floor(by) - 1, math.ceil(bw) + 3, math.ceil(bh) + 3)
 
     SOUND_ICONS = {"headset": ("audio-headphones", "audio-headset", "audio-volume-high"),
                    "display": ("video-display", "audio-card", "audio-volume-high"),
@@ -804,8 +816,17 @@ class Taskbar(Gtk.Window):
         return w + self.PAD_X
 
     def _toggl_today(self):
+        """Seconds tracked today. The finished entries are added up once for each State and day (issue #2: this runs for
+        every frame); only the running timer's part is counted now, so it still ticks."""
         s = self.toggl
-        return toggl.today_seconds(s.entries, s.running) if s is not None and s.known else 0
+        if s is None or not s.known:
+            return 0
+        now = time.time()
+        day = time.localtime(now)[:3]
+        cache = self._today_cache
+        if cache is None or cache[0] is not s or cache[1] != day:
+            cache = self._today_cache = (s, day, toggl.today_seconds(s.entries, None, now))
+        return cache[2] + (toggl.today_seconds((), s.running, now) if s.running else 0)
 
     def _toggl_nag(self):
         """Extra 4: during work hours without a timer, "Start timer" shakes (like a window minimised for too long)."""
@@ -1045,7 +1066,9 @@ class Taskbar(Gtk.Window):
         if not self._any_busy():
             self._spin_timer = 0
             return False
-        self.area.queue_draw()
+        for rects in self._spin_rects.values():       # only the badges: the rest of the bar did not change (issue #2)
+            for x, y, w, h in rects:
+                self.area.queue_draw_area(x, y, w, h)
         return True
 
     def _dots(self, item):
@@ -1087,6 +1110,8 @@ class Taskbar(Gtk.Window):
             cr.set_line_width(1)
             cr.set_source_rgba(1, 1, 1, 0.35 * fade)
             if st == "busy":                                  # a light runs round the edge: this one is working
+                if self._badge_sink is not None:
+                    self._badge_sink.append((math.floor(x) - 2, math.floor(y) - 2, math.ceil(w) + 5, self.DOT + 5))
                 cr.stroke_preserve()
                 length = 2 * (w - self.DOT) + math.pi * self.DOT
                 cr.set_dash([length * self.SPIN_ARC, length * (1 - self.SPIN_ARC)],
@@ -1311,12 +1336,29 @@ class Taskbar(Gtk.Window):
                 cr.set_source_rgba(*themes.current().accent_edge, 0.55 * strength)
                 cr.set_line_width(1.2)
                 cr.stroke()
-        for key, (x, w) in self.row.positions().items():
+        try:
+            damage = [(r.x, r.x + r.width) for r in cr.copy_clip_rectangle_list()]
+        except cairo.Error:                                               # not a list of rectangles: paint everything
+            damage = None
+        positions = self.row.positions()
+        for key in [k for k in self._spin_rects if k not in positions]:
+            del self._spin_rects[key]
+        for key, (x, w) in positions.items():
             item = self.items.get(key)
             if item is None:
                 continue
             bx, by, bw, bh = self._box_rect(key, x, w)
-            self._paint_box(cr, bx, by, bw, bh, item)
+            if damage is not None and not any(bx - 1 < x2 and x1 < bx + bw + 1 for x1, x2 in damage):
+                continue                                                  # outside what must be repainted (issue #2)
+            self._badge_sink = sink = []
+            try:
+                self._paint_box(cr, bx, by, bw, bh, item)
+            finally:
+                self._badge_sink = None
+            if sink:
+                self._spin_rects[key] = sink
+            else:
+                self._spin_rects.pop(key, None)
         return False
 
     # -------------------------------------------------------------------- glass

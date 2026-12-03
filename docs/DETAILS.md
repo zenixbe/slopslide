@@ -354,6 +354,24 @@ window, and reserves the taskbar's strip with `_NET_WM_STRUT_PARTIAL`.
 - `sdesk/xwm.py` – X11 backend (also the invisible input-only windows that catch right-clicks in the gaps)
 - `sdesk/taskbar.py` – GTK taskbar + drop outline · `sdesk/menu.py` – add-window menu · `sdesk/app.py` – wiring · `sdesk/dock.py` – switch Deepin's dock off/on
 
+### Work at rest
+
+While nothing moves, sdesk does as little as it can (issue #2):
+
+- The taskbar repaints only what changed: the "working" thread badges 20 times a second and the Toggl timer once a
+  second, not the whole bar. Today's Toggl total is added up once for each update from Second Brain; only the running
+  timer is counted again.
+- `xwm.py` asks every window of `_NET_CLIENT_LIST` to report its changes (`StructureNotify`, `PropertyNotify`) and
+  counts them (`geometry_serial`). The scans of the window list (the sidebar, the windows that lie over a gap) are read
+  again only after such a change, and at the latest after 2 seconds (`RESCAN_S`), in case a change came without an event.
+- The controller compares window sizes (`reconcile`) only after such a change or after it moved a window itself, and
+  also at the latest every 2 seconds (`RECONCILE_RESCAN_S`).
+
+Not cached: what a drag or a resize by hand reads (the pointer 33 times a second, the frame of the window under way).
+
+To measure: `lab/demo_cpu.py` runs sdesk in the lab with a running stand-in timer and one "working" badge, then
+`top -b -d 20 -n 2 -p <pid>`.
+
 ## A desktop icon to start and stop it
 
     launcher/install.sh            # puts "Scrolling Desktop" on the desktop and in the application menu
@@ -376,6 +394,7 @@ autostart entry.
     .venv/bin/python lab/demo_window.py Files nautilus 3b6ea5 &    # spawn test windows
     .venv/bin/python -m sdesk &
     .venv/bin/python lab/shot.py out.png                            # screenshot
+    .venv/bin/python lab/demo_cpu.py --sound off --battery off &    # instead of -m sdesk: the "at rest" scenario, to measure CPU
     lab/stop_lab.sh
 
 The lab never sets `KWIN_COMPOSE`: Deepin saves that in a dconfig shared with the real session, which silently switched the real desktop to "performance" mode. It suspends the lab compositor over the lab's own D-Bus instead.
