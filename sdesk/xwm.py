@@ -1,6 +1,7 @@
 """X11 backend: talks EWMH to the running window manager (kwin_x11 on Deepin)."""
 import os
 import signal
+import time
 from dataclasses import dataclass
 
 from Xlib import X, Xatom, Xcursorfont as cursorfont, display, error, protocol
@@ -11,6 +12,13 @@ from .layout import Rect
 NO_DESKTOP_FILTER = 0xFFFFFFFF   # _NET_WM_DESKTOP value of "on all desktops"
 LOCK_MASKS = (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask)   # caps/num lock combos
 SUPER = X.Mod4Mask
+RESCAN_S = 2.0                   # a cached scan of the window list is never older than this, whatever the events said
+# what a scan of the window list reads: an event about one of these means the cached scans are stale (issue #2)
+GEOMETRY_PROPS = frozenset(("_NET_WM_STATE", "_NET_WM_WINDOW_TYPE", "WM_TRANSIENT_FOR", "_NET_FRAME_EXTENTS",
+                            "_GTK_FRAME_EXTENTS", "_NET_WM_DESKTOP", "WM_STATE"))
+ROOT_GEOMETRY_PROPS = frozenset(("_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA", "_NET_DESKTOP_GEOMETRY"))
+STRUCTURE_EVENTS = frozenset((X.ConfigureNotify, X.MapNotify, X.UnmapNotify, X.DestroyNotify, X.ReparentNotify,
+                              X.GravityNotify, X.CirculateNotify))
 
 
 @dataclass
@@ -25,7 +33,11 @@ class XWM:
         self.root = self.d.screen().root
         self.exclude_xids = exclude_xids
         self._wins = {}                  # xid -> Window resource
-        self._watched = set()
+        self._watched = set()            # windows whose property changes mean "look at the window list again"
+        self._tracked = set()            # every window of the client list: we hear when it moves, resizes, maps, changes
+        self._geo_serial = 0             # goes up when such a window (or the list) changed: see geometry_serial
+        self._scans = {}                 # name -> (serial, time, argument, result) of a scan of the window list
+        self._atom_names = {}            # atom -> name (an atom keeps its name for as long as the X server runs)
         self._own_strut = {}
         self._zone_wins = []             # pool of invisible input-only windows (right-click targets)
         self._zone_idx = {}              # their xid -> insert index
@@ -42,7 +54,7 @@ class XWM:
         self._keys = {}                             # (keycode, modifiers without locks) -> name
         self.on_zone_menu = lambda idx, x, y: None
         self.on_zone_resize = lambda idx, x, y: None      # left button pressed in a gap: the user grabbed it to resize
-        self.root.change_attributes(event_mask=X.PropertyChangeMask)
+        self.root.change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask)
         self.d.flush()
 
     # -------------------------------------------------------------- basics
@@ -70,8 +82,48 @@ class XWM:
         v = self._prop(window, name)
         return [] if v is None else list(v)
 
+    def _atom_name(self, atom):
+        name = self._atom_names.get(atom)
+        if name is None:
+            name = self._atom_names[atom] = self.d.get_atom_name(atom)
+        return name
+
     def _atoms(self, window, name):
-        return [self.d.get_atom_name(a) for a in self._cardinals(window, name)]
+        return [self._atom_name(a) for a in self._cardinals(window, name)]
+
+    # ------------------------------------------- cached scans of the window list
+    def geometry_serial(self):
+        """A number that goes up whenever a window of the client list moved, was resized, mapped or unmapped, changed its
+        state, type, parent or frame, and whenever the list itself changed. While it stays the same (and ``pump`` ran),
+        nothing that a scan of the window list reads has changed."""
+        return self._geo_serial
+
+    def _client_ids(self):
+        """The ids of ``_NET_CLIENT_LIST``. Every window in it is told to report its changes, before anything is read
+        from it: from then on a change cannot be missed."""
+        ids = self._cardinals(self.root, "_NET_CLIENT_LIST")
+        known = set(ids)
+        self._tracked &= known                         # an id of a closed window may be given to a new one
+        self._watched &= known
+        skip = self.exclude_xids()
+        for xid in ids:
+            if xid not in self._tracked and xid not in skip:
+                self._tracked.add(xid)
+                self.win(xid).change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask,
+                                                onerror=error.CatchError())
+        return ids
+
+    def _scan(self, name, arg, compute):
+        """``compute()``, or its last result if nothing changed since (same ``arg``, same ``geometry_serial``) and that
+        result is younger than RESCAN_S. The age limit covers a change that came without an event."""
+        hit = self._scans.get(name)
+        now = time.monotonic()
+        if hit is not None and hit[0] == self._geo_serial and hit[2] == arg and now - hit[1] < RESCAN_S:
+            return hit[3]
+        serial = self._geo_serial
+        result = compute()
+        self._scans[name] = (serial, now, arg, result)
+        return result
 
     def _send(self, window, name, data, mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask):
         data = [v & 0xFFFFFFFF for v in data]          # negative coordinates -> two's complement
@@ -111,7 +163,7 @@ class XWM:
     def list_windows(self):
         cur = self.current_desktop()
         out = []
-        for xid in self._cardinals(self.root, "_NET_CLIENT_LIST"):
+        for xid in self._client_ids():
             if xid in self.exclude_xids():
                 continue
             w = self.win(xid)
@@ -121,13 +173,9 @@ class XWM:
         return out
 
     def _watch(self, w):
-        if w.id in self._watched:
-            return
+        """A change of this window's properties means: look at the window list again (see ``pump``). The events
+        themselves are asked for in ``_client_ids``, for every window of the list."""
         self._watched.add(w.id)
-        try:
-            w.change_attributes(event_mask=X.PropertyChangeMask)
-        except error.XError:
-            pass
 
     def _manageable(self, w, cur_desktop):
         try:
@@ -148,8 +196,12 @@ class XWM:
             return False
 
     def _sidebar_candidates(self):
+        """What ``layout.find_sidebar_candidate`` chooses from. Read again only after something changed (issue #2)."""
+        return self._scan("sidebar", None, self._read_sidebar_candidates)
+
+    def _read_sidebar_candidates(self):
         cands = []
-        for xid in self._cardinals(self.root, "_NET_CLIENT_LIST"):
+        for xid in self._client_ids():
             if xid in self.exclude_xids() or xid in self._attached_marked:     # a docked panel is no screen sidebar
                 continue
             w = self.win(xid)
@@ -168,9 +220,13 @@ class XWM:
     def gap_obstacles(self, strip_xids):
         """Rects of mapped windows that may lie over a gap of the strip and must keep their clicks: tool windows (UTILITY,
         TOOLBAR) and anything transient for a window of the strip (``strip_xids``), such as a docked side panel or a
-        dialog."""
+        dialog. Read again only after something changed (issue #2)."""
+        strip_xids = frozenset(strip_xids)
+        return self._scan("gap", strip_xids, lambda: self._read_gap_obstacles(strip_xids))
+
+    def _read_gap_obstacles(self, strip_xids):
         out = []
-        for xid in self._cardinals(self.root, "_NET_CLIENT_LIST"):
+        for xid in self._client_ids():
             if xid in strip_xids or xid in self.exclude_xids():
                 continue
             w = self.win(xid)
@@ -197,7 +253,7 @@ class XWM:
         of the strip (``strip_xids``), such as a side panel docked against its parent. Every UTILITY window is watched,
         so that a WM_TRANSIENT_FOR set after it appeared is noticed (see ``pump``)."""
         out = {}
-        for xid in self._cardinals(self.root, "_NET_CLIENT_LIST"):
+        for xid in self._client_ids():
             if xid in strip_xids or xid in self.exclude_xids():
                 continue
             w = self.win(xid)
@@ -231,6 +287,8 @@ class XWM:
                 pass
         for xid in self._attached_marked - xids:
             self._unmark(xid)
+        if xids != self._attached_marked:
+            self._geo_serial += 1                      # an attached window is no sidebar candidate
         self._attached_marked = xids
         self.d.flush()
 
@@ -250,6 +308,7 @@ class XWM:
         for xid in self._attached_marked:
             self._unmark(xid)
         self._attached_marked = set()
+        self._geo_serial += 1
         self.root.delete_property(self.atom("_SDESK_ATTACHED_MANAGER"))
         self._manager_set = False
         self.d.sync()
@@ -554,16 +613,25 @@ class XWM:
         titles = set()
         while self.d.pending_events():
             ev = self.d.next_event()
-            if ev.type == X.PropertyNotify:
-                name = self.d.get_atom_name(ev.atom)
+            if ev.type in STRUCTURE_EVENTS:
+                self._geo_serial += 1
+            elif ev.type == X.PropertyNotify:
+                name = self._atom_name(ev.atom)
                 if ev.window.id == self.root.id:
+                    if name in ROOT_GEOMETRY_PROPS:
+                        self._geo_serial += 1
                     if name in ("_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP"):
                         clients = True
                     elif name == "_NET_ACTIVE_WINDOW":
                         active = True
                     elif name == "_NET_WORKAREA":
                         workarea = True
-                elif name in ("_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_ICON"):
+                    continue
+                if name in GEOMETRY_PROPS:
+                    self._geo_serial += 1
+                if ev.window.id not in self._watched:
+                    continue                           # only told so that the cached scans stay right
+                if name in ("_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_ICON"):
                     titles.add(ev.window.id)
                 elif name in ("_NET_WM_STATE", "_NET_WM_DESKTOP", "_NET_WM_WINDOW_TYPE", "WM_TRANSIENT_FOR"):
                     clients = True

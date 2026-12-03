@@ -264,3 +264,28 @@ def test_service_survives_second_brain_down(fake):
         assert s.running is None
     finally:
         svc.stop()
+
+
+# --------------------------------------------- issue #2: the bar adds today's finished entries up once
+def test_the_bar_counts_today_once_for_each_state_and_the_running_timer_still_ticks(monkeypatch):
+    from types import SimpleNamespace
+    from sdesk import taskbar
+    now = [datetime(2026, 5, 18, 14, 0, 0).timestamp()]
+    monkeypatch.setattr(taskbar.time, "time", lambda: now[0])
+    calls = []
+    real = t.today_seconds
+    monkeypatch.setattr(taskbar.toggl, "today_seconds", lambda e, r=None, n=None: calls.append(len(e)) or real(e, r, n))
+    entries = ({"occurred_at": datetime.fromtimestamp(now[0] - 4 * 3600).astimezone().isoformat(), "duration_sec": 3600},)
+    running = {"start": datetime.fromtimestamp(now[0] - 1800).astimezone().isoformat()}
+    bar = SimpleNamespace(toggl=t.State(running=running, entries=entries, known=True), _today_cache=None)
+    today = lambda: taskbar.Taskbar._toggl_today(bar)       # noqa: E731
+    assert today() == real(entries, running, now[0]) == 3600 + 1800
+    now[0] += 7
+    assert today() == 3600 + 1807                           # the running part is counted now, every time
+    assert calls.count(1) == 1                              # the entries were parsed once
+    bar.toggl = t.State(running=None, entries=entries + entries, known=True)       # a new state from the service
+    assert today() == 7200
+    now[0] += 12 * 3600                                     # past midnight: yesterday's entries no longer count
+    assert today() == 0
+    bar.toggl = t.State()                                   # nothing known yet
+    assert today() == 0

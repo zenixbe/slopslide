@@ -39,3 +39,110 @@ def test_place_many_uses_net_moveresize_window_as_pager_and_keeps_negative_x():
     assert ex - (1 << 32) == -662 and ey == 40              # negative x is sent as is (two's complement), not clamped
     assert (ew, eh) == (360, 902)                           # outer frame minus _NET_FRAME_EXTENTS
     assert e6.data[1][1] - (1 << 32) == -302
+
+
+# ------------------------------------------------------- issue #2: scans of the window list are cached
+from types import SimpleNamespace  # noqa: E402
+
+from Xlib import X  # noqa: E402
+
+from sdesk import xwm as xwm_mod  # noqa: E402
+
+NAMES = {1: "_NET_WM_STATE", 2: "_NET_WM_NAME", 3: "_NET_CLIENT_LIST", 4: "_NET_WM_USER_TIME"}
+
+
+class _EventDisplay:
+    def __init__(self):
+        self.events, self.name_calls = [], 0
+
+    def pending_events(self): return len(self.events)
+    def next_event(self): return self.events.pop(0)
+
+    def get_atom_name(self, atom):
+        self.name_calls += 1
+        return NAMES[atom]
+
+
+def _event_xwm():
+    x = XWM.__new__(XWM)
+    x.d, x.root = _EventDisplay(), SimpleNamespace(id=1000)
+    x._watched, x._tracked, x._geo_serial, x._scans, x._atom_names = {5}, {5, 6}, 0, {}, {}
+    x._zone_idx, x._keys = {}, {}
+    x.fired = []
+    x.on_clients = lambda: x.fired.append("clients")
+    x.on_active = x.on_workarea = lambda: None
+    x.on_title = lambda wid: x.fired.append(("title", wid))
+    return x
+
+
+def _prop(window, atom):
+    return SimpleNamespace(type=X.PropertyNotify, window=SimpleNamespace(id=window), atom=atom)
+
+
+def test_a_scan_is_reused_until_a_window_changes(monkeypatch):
+    clock = [50.0]
+    monkeypatch.setattr(xwm_mod.time, "monotonic", lambda: clock[0])
+    x, calls = _event_xwm(), []
+    scan = lambda: x._scan("gap", frozenset({5}), lambda: calls.append(1) or ["result"])   # noqa: E731
+    assert scan() == ["result"] and scan() == ["result"] and len(calls) == 1
+    x.d.events.append(SimpleNamespace(type=X.ConfigureNotify, window=SimpleNamespace(id=6)))   # a window moved or resized
+    x.pump()
+    scan()
+    assert len(calls) == 2
+    for ev in (X.MapNotify, X.UnmapNotify):                 # appeared / went away
+        x.d.events.append(SimpleNamespace(type=ev, window=SimpleNamespace(id=6)))
+        x.pump()
+        scan()
+    assert len(calls) == 4
+    x.d.events.append(_prop(6, 1))                          # its state changed (e.g. no longer always on top)
+    x.pump()
+    scan()
+    assert len(calls) == 5
+    x.d.events.append(_prop(1000, 3))                       # the window list changed
+    x.pump()
+    scan()
+    assert len(calls) == 6
+    x.d.events.append(_prop(6, 4))                          # a property no scan reads: still valid
+    x.pump()
+    scan()
+    assert len(calls) == 6
+
+
+def test_a_scan_is_read_again_for_another_strip_and_after_a_while(monkeypatch):
+    clock = [50.0]
+    monkeypatch.setattr(xwm_mod.time, "monotonic", lambda: clock[0])
+    x, calls = _event_xwm(), []
+    x._scan("gap", frozenset({5}), lambda: calls.append(1))
+    x._scan("gap", frozenset({5, 7}), lambda: calls.append(1))          # the strip has another window now
+    assert len(calls) == 2
+    clock[0] += xwm_mod.RESCAN_S + 0.1                                  # a change without an event is found by then
+    x._scan("gap", frozenset({5, 7}), lambda: calls.append(1))
+    assert len(calls) == 3
+
+
+def test_marking_an_attached_window_makes_the_sidebar_scan_stale():
+    x = _event_xwm()
+    x._attached_marked, x._manager_set = set(), True
+    x.win = lambda wid: SimpleNamespace(change_property=lambda *a, **k: None)
+    x.atom = lambda name: 1
+    x.d.flush = lambda: None
+    before = x.geometry_serial()
+    x.mark_attached({6})
+    assert x.geometry_serial() > before
+
+
+def test_only_watched_windows_ask_for_a_new_window_list_or_title():
+    x = _event_xwm()
+    x.d.events += [_prop(6, 1), _prop(6, 2)]                # tracked for the cache only (e.g. the sidebar)
+    x.pump()
+    assert x.fired == []
+    x.d.events += [_prop(5, 1), _prop(5, 2)]                # a window of the strip
+    x.pump()
+    assert x.fired == ["clients", ("title", 5)]
+
+
+def test_atom_names_are_asked_once():
+    x = _event_xwm()
+    x.d.events += [_prop(5, 2), _prop(5, 2), _prop(5, 2)]
+    x.pump()
+    assert x.d.name_calls == 1

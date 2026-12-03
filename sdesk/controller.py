@@ -32,6 +32,7 @@ EDGE_SCROLL_ZONE = 90
 EDGE_SCROLL_SPEED = 38
 SETTLE_S = 0.25     # ignore geometry for this long after we moved a window
 SIZE_RETRIES = 4    # how often we say "this size" again to a window that put its own size back, before giving in
+RECONCILE_RESCAN_S = 2.0   # with a backend that reports changes, sizes are still compared this often without one
 
 
 class Controller:
@@ -90,6 +91,9 @@ class Controller:
         self._last_active = None     # the last strip window that had the focus: a new window opens to its right
         self._size_tries = {}       # wid -> times we re-sent its size because it did not take it
         self._last_vis = ()
+        self._place_seq = 0         # goes up with every batch of moves we send
+        self._recon_key = None      # (backend's geometry serial, _place_seq) of the last reconcile that found all in order
+        self._recon_at = 0.0        # monotonic time of that
         self._settled = False       # the strip is at rest and its gap zones are shown
         self.attached = {}          # child -> parent: UTILITY windows transient for a strip window, docked to its left
         self.att_w = {}             # child -> its visible width (what it takes of its parent's slot)
@@ -239,6 +243,7 @@ class Controller:
         if not moves:
             return
         now = time.monotonic()
+        self._place_seq += 1
         many = getattr(self.b, "place_many", None)
         if many is not None:
             many(moves)
@@ -785,15 +790,23 @@ class Controller:
         window shorter or taller than the strip (and wider than the new-window cap). So when a window's real size differs
         from what we placed, we place it again, a few times. Only a window that keeps refusing (its minimum or maximum
         size forbids it) is taken as it is, and the layout follows it."""
+        now = time.monotonic()
+        # A backend that counts the changes of its windows (``geometry_serial``, issue #2): while nothing changed and we
+        # moved nothing since a pass that found every size right, the sizes are still right. No X round trips then.
+        serial = getattr(self.b, "geometry_serial", lambda: None)()
+        key = (serial, self._place_seq)
+        if serial is not None and key == self._recon_key and now - self._recon_at < RECONCILE_RESCAN_S:
+            return
         _, _, down = self.b.pointer()
         if down or self.drag or self.resizing is not None:
             return
-        now = time.monotonic()
-        changed = resend = False
+        changed = resend = waiting = False
         for wid in self.order:
             placed = self.placed.get(wid)
-            if (placed is None or wid in self.hidden or now - self.placed_at.get(wid, 0) < 0.2
-                    or self._animating(wid)):
+            if placed is None or wid in self.hidden:
+                continue
+            if now - self.placed_at.get(wid, 0) < 0.2 or self._animating(wid):
+                waiting = True                           # too early to judge this one: look again next time
                 continue
             frame = self.b.frame_rect(wid)
             if frame is None:
@@ -813,6 +826,8 @@ class Controller:
             changed = True
         if self._attached_resized():                    # e.g. the user made the docked panel wider
             changed = True
+        self._recon_key = None if (changed or resend or waiting) else key
+        self._recon_at = now
         if changed:
             self.layout()
         elif resend:

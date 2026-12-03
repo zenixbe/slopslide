@@ -1136,3 +1136,75 @@ def test_attached_window_parks_with_its_parent(attached_long):
     settle(c)
     assert b.frames[3].right == ctl.KEEP_ON_SCREEN
     assert b.frames[9].right == ctl.KEEP_ON_SCREEN
+
+
+# ------------------------------------------- issue #2: no size checks while the backend says nothing changed
+class CountingBackend(FakeBackend):
+    """A backend that counts the changes of its windows, like XWM.geometry_serial, and its own frame_rect calls."""
+    serial = 0
+    reads = 0
+
+    def geometry_serial(self): return self.serial
+
+    def frame_rect(self, wid):
+        self.reads += 1
+        return super().frame_rect(wid)
+
+
+def counting_setup(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(ctl.time, "monotonic", lambda: clock[0])
+    b = CountingBackend({1: Rect(0, 50, 500, 700), 2: Rect(600, 50, 500, 700)})
+    c = Controller(b, gap=20, margin=30)
+    c.refresh_windows()
+    settle(c)
+    clock[0] += 5
+    c.reconcile()                                   # a pass that finds every size right
+    b.reads = 0
+    return b, c, clock
+
+
+def test_reconcile_reads_no_frames_while_nothing_changed(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    for _ in range(5):
+        clock[0] += 0.12
+        c.reconcile()
+    assert b.reads == 0
+
+
+def test_reconcile_looks_again_when_a_window_changed(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    f = b.frames[2]
+    b.frames[2] = Rect(f.x, f.y, f.w, 420)          # the app put its own height back ...
+    b.serial += 1                                   # ... and the backend heard about it
+    run_reconcile(c, clock, 3)
+    assert b.frames[2].h == b.frames[1].h           # it was told its size again
+
+
+def test_reconcile_looks_again_after_we_moved_a_window(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    c.scroll_by(40); settle(c)
+    clock[0] += 5
+    c.reconcile()
+    assert b.reads > 0
+
+
+def test_reconcile_looks_again_after_a_while_even_without_a_change(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    f = b.frames[2]
+    b.frames[2] = Rect(f.x, f.y, f.w, 420)          # a change the backend never heard about
+    clock[0] += ctl.RECONCILE_RESCAN_S + 0.1
+    run_reconcile(c, clock, 3)
+    assert b.frames[2].h == b.frames[1].h
+
+
+def test_reconcile_keeps_looking_at_a_window_that_was_just_placed(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    c.scroll_by(40); settle(c)
+    clock[0] += 0.05                                # too early to judge: this pass decides nothing
+    c.reconcile()
+    f = b.frames[2]
+    b.frames[2] = Rect(f.x, f.y, f.w, 420)          # no serial change (e.g. the event is still on its way)
+    clock[0] += 0.5
+    run_reconcile(c, clock, 3)
+    assert b.frames[2].h == b.frames[1].h
