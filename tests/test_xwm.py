@@ -165,3 +165,14 @@ def test_a_workarea_written_again_unchanged_is_ignored():
     x.d.events += [_prop(1000, 77)]
     x.pump()
     assert x.fired == ["workarea", "workarea"] and x.geometry_serial() > serial
+
+
+def test_events_that_python_xlib_read_already_are_reported():
+    """Issue #30: events read while a request waited for its answer never make the socket readable again."""
+    x = XWM.__new__(XWM)
+    x.d = SimpleNamespace(display=SimpleNamespace(event_queue=[]))
+    assert x.events_queued() is False
+    x.d.display.event_queue.append(object())
+    assert x.events_queued() is True
+    x.d = SimpleNamespace(display=SimpleNamespace(), pending_events=lambda: 2)      # a python-xlib without that list
+    assert x.events_queued() is True

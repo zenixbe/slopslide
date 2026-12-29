@@ -363,14 +363,30 @@ While nothing moves, sdesk does as little as it can (issue #2):
   timer is counted again.
 - `xwm.py` asks every window of `_NET_CLIENT_LIST` to report its changes (`StructureNotify`, `PropertyNotify`) and
   counts them (`geometry_serial`). The scans of the window list (the sidebar, the windows that lie over a gap) are read
-  again only after such a change, and at the latest after 2 seconds (`RESCAN_S`), in case a change came without an event.
-- The controller compares window sizes (`reconcile`) only after such a change or after it moved a window itself, and
-  also at the latest every 2 seconds (`RECONCILE_RESCAN_S`).
+  again only after such a change.
+- The controller compares window sizes (`reconcile`) only after such a change or after it moved a window itself.
+- No timer looks at the pointer or the windows 33 times a second any more (issue #30). The main loop waits for the X
+  connection (`XEvents` in `app.py`) and for a slow timer of 1 second. The fast timer of 30 ms (`pace.py`) starts when
+  an X event changed a window of the list, when sdesk moves windows itself, and when the menu or the Toggl card opens.
+  It stops by itself when all of these are over: no mouse button is held, no drag or resize by hand is under way, the
+  menu and the card are closed, and every check has seen the last change.
+- A drag or a resize by hand needs no event of the mouse: kwin moves or resizes the window, the window reports that
+  (`ConfigureNotify`), and that starts the fast timer. It then reads the pointer 33 times a second, as before, until the
+  button is released.
+- The safety net, for a change that came without an event: the slow timer reads the pointer once a second (one request),
+  and every check of the windows runs once in 30 seconds all the same (`REST_S`). Before issue #30 that was every
+  2 seconds; one such pass is about 9 requests for each window.
 
 Not cached: what a drag or a resize by hand reads (the pointer 33 times a second, the frame of the window under way).
 
-To measure: `lab/demo_cpu.py` runs sdesk in the lab with a running stand-in timer and one "working" badge, then
-`top -b -d 20 -n 2 -p <pid>`.
+Measured in the lab (Xvfb, kwin_x11 without compositor, 6 windows and a sidebar, 10 s): the main thread woke 100 times a
+second before issue #30 and 2 times after it (9 in the 10 seconds that hold the pass of every 30 seconds; 4 on average),
+and used 1.0% and 0.2% of one core. With one "working" badge: 140 and 46 times a second; the badge itself repaints 20 times a second.
+
+To measure: `lab/demo_cpu.py` runs sdesk in the lab with a running stand-in timer and one "working" badge (add
+`--threads off` for no badge), then `top -b -d 20 -n 2 -p <pid>` for the CPU, and for the wake-ups of the main thread
+read `voluntary_ctxt_switches` in `/proc/<pid>/task/<pid>/status` twice, 10 seconds apart. Each X request that waits for
+an answer counts as one wake-up there.
 
 ## A desktop icon to start and stop it
 
@@ -395,6 +411,7 @@ autostart entry.
     .venv/bin/python -m sdesk &
     .venv/bin/python lab/shot.py out.png                            # screenshot
     .venv/bin/python lab/demo_cpu.py --sound off --battery off &    # instead of -m sdesk: the "at rest" scenario, to measure CPU
+    .venv/bin/python lab/check_pace.py . /tmp/pace.json             # wake-ups at rest, and drag / resize / menu / sidebar by xdotool (issue #30)
     lab/stop_lab.sh
 
 The lab never sets `KWIN_COMPOSE`: Deepin saves that in a dconfig shared with the real session, which silently switched the real desktop to "performance" mode. It suspends the lab compositor over the lab's own D-Bus instead.

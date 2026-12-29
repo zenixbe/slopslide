@@ -1208,3 +1208,45 @@ def test_reconcile_keeps_looking_at_a_window_that_was_just_placed(monkeypatch):
     clock[0] += 0.5
     run_reconcile(c, clock, 3)
     assert b.frames[2].h == b.frames[1].h
+
+
+# ------------------------------------------------------- issue #30: what keeps the fast timer running
+def test_reconcile_is_pending_until_a_pass_found_every_size_right(monkeypatch):
+    b, c, clock = counting_setup(monkeypatch)
+    assert not c.reconcile_pending()                # at rest: nothing for the fast timer to follow
+    b.serial += 1                                   # a window changed
+    assert c.reconcile_pending()
+    clock[0] += 1
+    c.reconcile()
+    assert not c.reconcile_pending()
+    c.scroll_by(40); settle(c)                      # we moved windows ourselves
+    assert c.reconcile_pending()
+    clock[0] += 0.05
+    c.reconcile()                                   # too early to judge them
+    assert c.reconcile_pending()
+    clock[0] += 1
+    c.reconcile()
+    assert not c.reconcile_pending()
+
+
+def test_reconcile_is_always_pending_without_a_backend_that_counts_changes():
+    c = Controller(FakeBackend({1: Rect(0, 50, 500, 700)}), gap=20, margin=30)
+    c.refresh_windows()
+    settle(c)
+    c.reconcile()
+    assert c.reconcile_pending()
+
+
+def test_poll_remembers_whether_a_button_is_held():
+    b = FakeBackend({1: Rect(0, 50, 500, 700)})
+    c = Controller(b, gap=20, margin=30)
+    c.refresh_windows()
+    settle(c)
+    c.poll()
+    assert c.button_down is False
+    b.down = True
+    c.poll()
+    assert c.button_down is True
+    b.down = False
+    c.poll()
+    assert c.button_down is False
