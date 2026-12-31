@@ -67,6 +67,13 @@ class XWM:
     def fileno(self):
         return self.d.fileno()
 
+    def events_queued(self):
+        """True if events wait that python-xlib has read already. It reads them while it waits for the answer to a
+        request, and the socket does not become readable again for those: a watch on ``fileno`` alone would leave them
+        until the next event arrives."""
+        queue = getattr(self.d.display, "event_queue", None)
+        return bool(queue) if queue is not None else self.d.pending_events() > 0     # another python-xlib: ask it
+
     def win(self, wid):
         if wid not in self._wins:
             self._wins[wid] = self.d.create_resource_object("window", wid)

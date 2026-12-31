@@ -11,7 +11,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import audio, battery, chrometabs, dock, exitlog, ipc, safety, threads, toggl  # noqa: E402
+from . import audio, battery, chrometabs, dock, exitlog, ipc, pace, safety, threads, toggl  # noqa: E402
 from . import menu as menus, theme as themes, togglcard  # noqa: E402
 from .edgefade import EdgeFade  # noqa: E402
 from .controller import LAUNCH_TIMEOUT, Controller  # noqa: E402
@@ -21,6 +21,26 @@ from .themewatch import ThemeWatcher  # noqa: E402
 from .togglcard import TogglCard  # noqa: E402
 from Xlib import X  # noqa: E402
 from .xwm import XWM  # noqa: E402
+
+
+class XEvents(GLib.Source):
+    """Calls ``on_events`` when the X connection of ``xwm`` has events: when its socket becomes readable, and when
+    python-xlib has read some already while it waited for an answer (``XWM.events_queued``). So no timer has to look."""
+
+    def __init__(self, xwm, on_events):
+        super().__init__()
+        self._queued, self._on_events = xwm.events_queued, on_events
+        self._tag = self.add_unix_fd(xwm.fileno(), GLib.IOCondition.IN)
+
+    def prepare(self):
+        return self._queued(), -1
+
+    def check(self):
+        return self._queued() or bool(self.query_unix_fd(self._tag))
+
+    def dispatch(self, callback, args):
+        self._on_events()
+        return True
 
 
 def parse_args(argv):
@@ -251,7 +271,7 @@ def main(argv=None):
         menu.popup(x, y, above=True, items=items, header=(info.title or info.wm_class or "Window").upper(),
                    on_pick=lambda _i: None, on_cancel=lambda: None)
 
-    state = {"audio": None, "menu_armed": False, "refresh_timer": 0, "ticking": False, "polls": 0, "title_timer": 0, "quitting": False}
+    state = {"audio": None, "menu_armed": False, "refresh_timer": 0, "ticking": False, "title_timer": 0, "quitting": False}
 
     def guarded(fn, default):
         """Run a timer/event callback; a bug in one frame must not kill the timer."""
@@ -270,9 +290,11 @@ def main(argv=None):
             traceback.print_exc()
             moving = False
         state["ticking"] = moving       # never leave the flag stuck on
+        pacer.wake()                    # windows moved: their sizes are checked again
         return moving
 
     def request_tick():
+        pacer.wake()
         if not state["ticking"]:
             state["ticking"] = True
             GLib.timeout_add(16, tick)
@@ -287,6 +309,8 @@ def main(argv=None):
             state["title_timer"] = GLib.timeout_add(150, refresh_titles)
 
     def poll():
+        """One look at the pointer and, if they are owed, the checks of the windows. Every 30 ms while something goes
+        on, once a second at rest: see ``busy`` and pace.py (issue #30)."""
         xwm.pump()
         ctl.poll()
         if menu.is_open():                        # a click anywhere outside the menu dismisses it
@@ -301,19 +325,31 @@ def main(argv=None):
                 state["card_armed"] = True
             elif state["card_armed"] and not toggl_card.contains(px, py):
                 toggl_card.cancel()
-        state["polls"] += 1
-        if state["polls"] % 4 == 0:
-            ctl.reconcile()
-        if state["polls"] % 10 == 0:
-            ctl.refresh_zones()                   # a tool window or dialog over a gap may have moved: keep its clicks
-        if state["polls"] % 20 == 0:
-            ctl.update_inset()                    # a floating sidebar may have appeared, moved or been resized
-            fade.keep_stacked()                   # and kwin may have stacked something above the cover
-        if state["polls"] % 1000 == 0:
-            fade.refresh()                        # roughly every 30 s: follow a changed wallpaper
-        return True
+        chores.run_due()
 
-    poll = guarded(poll, True)
+    def busy():
+        """What the fast timer has to follow: a held mouse button (a drag or a resize by hand may be under way), an open
+        menu or Toggl card (a click outside closes it), and a window that changed or that we moved, until every check
+        has seen it. An animation counts through the windows it moves."""
+        return (ctl.button_down or ctl.resizing is not None or bool(ctl.drag and ctl.drag["source"] == "window")
+                or menu.is_open() or (toggl_card is not None and toggl_card.is_open())
+                or chores.pending() or ctl.reconcile_pending())
+
+    def update_inset():
+        ctl.update_inset()                        # a floating sidebar may have appeared, moved or been resized
+        fade.keep_stacked()                       # and kwin may have stacked something above the cover
+
+    chores = pace.Chores(xwm.geometry_serial)
+    chores.add(0.12, ctl.reconcile, owed=ctl.reconcile_pending)
+    chores.add(0.3, ctl.refresh_zones)            # a tool window or dialog over a gap may have moved: keep its clicks
+    chores.add(0.6, update_inset)
+    pacer = pace.Pacer(poll, busy, GLib.timeout_add)
+
+    def on_x_events():
+        before = xwm.geometry_serial()
+        xwm.pump()
+        if xwm.geometry_serial() != before:       # a window moved, was resized, appeared, went away, changed its state
+            pacer.wake(now=True)
 
     ctl.request_tick = request_tick
     ctl.on_change = lambda: state["bar"].refresh()
@@ -466,8 +502,13 @@ def main(argv=None):
     xwm.on_workarea = ctl.layout
     xwm.on_title = on_title
     xwm.on_scroll = ctl.scroll_step_dir
-    GLib.io_add_watch(xwm.fileno(), GLib.IO_IN, guarded(lambda *_: xwm.pump() or True, True))
-    GLib.timeout_add(30, poll)
+    menu.connect("show", lambda *_: pacer.wake())
+    if toggl_card is not None:
+        toggl_card.connect("show", lambda *_: pacer.wake())
+    state["x_events"] = XEvents(xwm, guarded(on_x_events, None))
+    state["x_events"].attach(None)
+    GLib.timeout_add_seconds(1, pacer.slow)       # whole seconds: GLib lets it share a wake-up with the clock
+    GLib.timeout_add_seconds(30, guarded(lambda: fade.refresh() or True, True))     # follow a changed wallpaper
 
     def shutdown(*_):
         if state["quitting"]:

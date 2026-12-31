@@ -95,6 +95,7 @@ class Controller:
         self._recon_key = None      # (backend's geometry serial, _place_seq) of the last reconcile that found all in order
         self._recon_at = 0.0        # monotonic time of that
         self._settled = False       # the strip is at rest and its gap zones are shown
+        self.button_down = False    # what the last poll saw: a mouse button is held
         self.attached = {}          # child -> parent: UTILITY windows transient for a strip window, docked to its left
         self.att_w = {}             # child -> its visible width (what it takes of its parent's slot)
         self.gtk = {}               # wid -> _GTK_FRAME_EXTENTS (left, right, top, bottom) of parents and children
@@ -705,8 +706,10 @@ class Controller:
 
     # ---------------------------------------- direct manipulation (poll)
     def poll(self):
-        """Called ~30x/second: detects window drags and resizes made with the mouse."""
+        """Called ~30x/second while something goes on (see pace.py), once a second otherwise: detects window drags and
+        resizes made with the mouse."""
         _, _, down = self.b.pointer()
+        self.button_down = down
         r = self.reserved
         if r and r["until"] is not None and time.monotonic() > r["until"]:
             self.release()                 # the launched app never opened a window
@@ -783,8 +786,14 @@ class Controller:
             self.layout()          # now snap the resized window into its slot
             self.on_change()
 
+    def reconcile_pending(self):
+        """True while ``reconcile`` still has work: a window changed, or we moved one, after its last pass that found
+        every size right. Always True with a backend that does not count the changes of its windows."""
+        serial = getattr(self.b, "geometry_serial", lambda: None)()
+        return serial is None or (serial, self._place_seq) != self._recon_key
+
     def reconcile(self):
-        """Quick check (~8x/s): windows must end up the size we gave them.
+        """Quick check (~8x/s while something goes on): windows must end up the size we gave them.
 
         Many apps open at their own size, or restore a saved size a moment after they appeared, which would leave a new
         window shorter or taller than the strip (and wider than the new-window cap). So when a window's real size differs
