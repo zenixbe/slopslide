@@ -116,11 +116,31 @@ If you keep a floating widget sidebar on the right edge (a widget panel, say), t
 the strip ends at the sidebar's left edge minus a small padding, windows centre on the middle of that area (the taskbar
 does too), and windows parked on the right hide under the sidebar. sdesk finds the sidebar by itself (a mapped,
 always-on-top *utility* window at the right edge that is tall and not huge; notification layers, ordinary windows and
-sdesk's own parked windows never count) and looks again every ~0.6 s, so moving or resizing it just works.
+sdesk's own parked windows never count) and looks again when a window changes (at most once per 0.6 s, and every 30 s at rest), so moving or resizing it just
+works.
 
     ./run.sh --edge-padding 24          # more room between the windows and the sidebar (default 16)
     ./run.sh --right-edge 400           # use exactly 400px instead of detecting
     ./run.sh --right-edge off           # ignore it
+
+**Contract with the sidebar's own code** (issue #6, llm-usage-sidebar#5). sdesk does not know the sidebar by name or
+by `WM_CLASS`. A window is the sidebar only while all of these are true (`layout.find_sidebar_candidate`):
+
+| What | Rule |
+|---|---|
+| `_NET_WM_WINDOW_TYPE` (first type) | `_NET_WM_WINDOW_TYPE_UTILITY` or `_NET_WM_WINDOW_TYPE_TOOLBAR` |
+| Map state | mapped (viewable), and `_NET_WM_STATE` does not hold `_NET_WM_STATE_HIDDEN` |
+| `_NET_WM_STATE` | holds `_NET_WM_STATE_ABOVE` or `_NET_WM_STATE_STAYS_ON_TOP` |
+| Right edge of the window | at most 80 px from the right edge of the screen |
+| Width | 120 px to 900 px |
+| Height | at least 40% of the screen height |
+| Listed | in `_NET_CLIENT_LIST`, not one of sdesk's own windows, and not a window that sdesk itself marked as attached (`_SDESK_ATTACHED`, see below) |
+
+Position and size are those of the window with its frame (`XWM.frame_rect`). If several windows qualify, the one that reaches furthest left wins. A window that breaks one rule is no longer the
+sidebar: the windows then use the full screen width again. In return sdesk keeps at least `--edge-padding` (16 px) free left
+of the sidebar, covers the edge gap (with a compositor, unless `--edge-gap off`), and never moves, resizes or restacks the sidebar. The sidebar needs no property of
+sdesk and no fixed width. In GTK terms it sets `set_type_hint(UTILITY)` and `set_keep_above(True)`. A change to one
+of the rules above needs a change on both sides: llm-usage-sidebar#5 holds its side.
 
 **Windows fold under a gap.** Windows never show under the sidebar: a click-through *dock-type* window holding a copy of
 the wallpaper covers everything from one gap (default: the edge padding, 16px) left of the sidebar to the screen edge, fully
